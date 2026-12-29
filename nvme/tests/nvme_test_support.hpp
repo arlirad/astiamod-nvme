@@ -14,6 +14,24 @@ namespace astia::arch {
     void cpu::relax() noexcept {}
 
     void cpu::full_fence() noexcept {}
+
+    void cpu::halt() {}
+
+    void cpu::interrupts() {}
+
+    void cpu::nointerrupts() {}
+
+    bool cpu::check_interrupts() {
+        return false;
+    }
+
+    bool cpu::in_interrupt() {
+        return false;
+    }
+
+    u32 cpu::current_index() {
+        return 0;
+    }
 } // namespace astia::arch
 
 namespace nvme_test {
