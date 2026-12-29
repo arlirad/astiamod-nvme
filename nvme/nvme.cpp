@@ -20,6 +20,7 @@
 
 namespace {
     using astia::operator""_ms;
+    using astia::operator""_s;
     using nvme_logs       = astia::log::context<"nvme">;
     using nvme_controller = nvme_logs::child<"controller">;
     using nvme_queue      = nvme_logs::child<"queue">;
@@ -29,6 +30,7 @@ namespace {
 
 namespace {
     constexpr unsigned queue_depth        = 16;
+    constexpr auto     async_timeout      = 30_s;
     constexpr unsigned timeout_spins      = 4000000;
     constexpr unsigned admin_identify     = 0x06;
     constexpr unsigned admin_create_io_cq = 0x05;
@@ -956,8 +958,13 @@ namespace {
                 pending.hardware_done = false;
                 pending.generation    = ++cid_generation;
 
+                // Poll frequently so completions do not wait for a timer tick,
+                // but give a queued device request a real controller timeout.
+                // The poll cadence is not a valid failure deadline: under SMP,
+                // normal queueing can keep a 64 KiB write outstanding for more
+                // than one millisecond.
                 request.poll_interval_ns(1_ms);
-                request.timeout_ns(1_ms);
+                request.timeout_ns(async_timeout);
 
                 pending.cid = allocate_cid();
 
