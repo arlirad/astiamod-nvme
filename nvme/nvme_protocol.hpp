@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 namespace nvme_protocol {
-    constexpr uint32_t max_transfer = astia::mm::page_size * 2u;
+    constexpr uint32_t max_transfer = astia::mm::page_size * 16u;
     constexpr uint8_t  flush_opcode = 0x00;
     constexpr uint8_t  write_opcode = 0x01;
     constexpr uint8_t  read_opcode  = 0x02;
@@ -35,7 +35,17 @@ namespace nvme_protocol {
         return offset <= bytes && static_cast<uint64_t>(length) <= bytes - offset;
     }
 
-    inline bool set_prp(command& value, uint64_t physical, uint32_t length) {
+    constexpr uint32_t page_count(uint32_t length) {
+        return length / astia::mm::page_size +
+               (length % astia::mm::page_size != 0 ? 1u : 0u);
+    }
+
+    constexpr uint32_t prp_list_entries(uint32_t length) {
+        return page_count(length) > 1 ? page_count(length) - 1u : 0;
+    }
+
+    inline bool set_prp(command& value, uint64_t physical, uint32_t length,
+                        uint64_t prp_list = UINT64_MAX) {
         if (physical == UINT64_MAX || length == 0)
             return false;
 
@@ -51,26 +61,34 @@ namespace nvme_protocol {
         if (length <= first)
             return true;
 
-        if (length - first > astia::mm::page_size)
+        if (length - first <= astia::mm::page_size) {
+            const uint64_t page =
+                physical & ~(static_cast<uint64_t>(astia::mm::page_size) - 1u);
+
+            if (page > UINT64_MAX - astia::mm::page_size)
+                return false;
+
+            const uint64_t second = page + astia::mm::page_size;
+
+            value.dword[8] = static_cast<uint32_t>(second);
+            value.dword[9] = static_cast<uint32_t>(second >> 32);
+
+            return true;
+        }
+
+        if ((physical & (astia::mm::page_size - 1u)) != 0 || prp_list == 0 ||
+            prp_list == UINT64_MAX)
             return false;
 
-        const uint64_t page =
-            physical & ~(static_cast<uint64_t>(astia::mm::page_size) - 1u);
+        const uint32_t pages = page_count(length);
 
-        if (page > UINT64_MAX - astia::mm::page_size)
+        if (pages - 1u > astia::mm::page_size / sizeof(uint64_t))
             return false;
 
-        const uint64_t second = page + astia::mm::page_size;
-
-        value.dword[8] = static_cast<uint32_t>(second);
-        value.dword[9] = static_cast<uint32_t>(second >> 32);
+        value.dword[8] = static_cast<uint32_t>(prp_list);
+        value.dword[9] = static_cast<uint32_t>(prp_list >> 32);
 
         return true;
-    }
-
-    constexpr uint32_t page_count(uint32_t length) {
-        return length / astia::mm::page_size +
-               (length % astia::mm::page_size != 0 ? 1u : 0u);
     }
 
     constexpr bool fits_one_page(uint64_t physical, uint32_t length) {
