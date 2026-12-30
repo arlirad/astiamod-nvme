@@ -36,7 +36,7 @@ namespace astia::arch {
 
 namespace nvme_test {
     inline unsigned    dma_release_count = 0;
-    inline const void* released_dma[256]{};
+    inline const void* released_dma[8192]{};
     inline unsigned    released_dma_count        = 0;
     inline bool        host_dma                  = false;
     inline astia::u64  bar_mapped                = 0;
@@ -52,7 +52,7 @@ namespace nvme_test {
     inline bool        disable_bus_master_result = true;
     inline bool (*before_disable_check)()        = nullptr;
     inline unsigned event_sequence               = 0;
-    inline unsigned dma_release_sequence[256]{};
+    inline unsigned dma_release_sequence[8192]{};
     inline unsigned bus_master_disable_sequence = 0;
 
     inline void reset_release_tracking() {

@@ -30,7 +30,7 @@ namespace {
 } // namespace
 
 namespace {
-    constexpr unsigned queue_depth        = 16;
+    constexpr unsigned max_queue_depth    = 64;
     constexpr auto     async_timeout      = 30_s;
     constexpr unsigned timeout_spins      = 4000000;
     constexpr unsigned admin_identify     = 0x06;
@@ -39,7 +39,7 @@ namespace {
     constexpr unsigned io_flush           = 0x00;
     constexpr unsigned io_write           = 0x01;
     constexpr unsigned io_read            = 0x02;
-    constexpr unsigned max_async_requests = 4;
+    constexpr unsigned max_async_requests = max_queue_depth - 1;
     constexpr unsigned max_sync_requests  = 4;
     constexpr unsigned max_retired_cids   = 32;
     constexpr unsigned max_namespaces     = 16;
@@ -198,11 +198,12 @@ namespace {
 
     struct controller : astia::dev::irqable {
         controller_lock           sync{};
-        astia::hw::pci_device*    pci             = nullptr;
-        volatile unsigned char*   registers       = nullptr;
-        unsigned long long        capability      = 0;
-        unsigned                  doorbell_stride = 4;
-        unsigned                  namespace_count = 0;
+        astia::hw::pci_device*    pci                = nullptr;
+        volatile unsigned char*   registers          = nullptr;
+        unsigned long long        capability         = 0;
+        unsigned                  doorbell_stride    = 4;
+        unsigned                  active_queue_depth = max_queue_depth;
+        unsigned                  namespace_count    = 0;
         char                      path_base[32]{};
         namespace_device          namespaces[max_namespaces]{};
         unsigned short            admin_sq_tail      = 0;
@@ -526,7 +527,26 @@ namespace {
             }
         }
 
+        unsigned io_queue_used() const {
+            unsigned used = 0;
+
+            for (const async_request& pending : async_requests) {
+                if (pending.used)
+                    ++used;
+            }
+
+            for (const sync_request& pending : sync_requests) {
+                if (pending.used)
+                    ++used;
+            }
+
+            return used;
+        }
+
         bool begin_sync(unsigned short& cid) {
+            if (active_queue_depth == 0 || io_queue_used() + 1 >= active_queue_depth)
+                return false;
+
             for (sync_request& pending : sync_requests) {
                 if (pending.used)
                     continue;
@@ -579,7 +599,8 @@ namespace {
         }
 
         void retire_io_completion() {
-            io_cq_head = static_cast<unsigned short>((io_cq_head + 1) % queue_depth);
+            io_cq_head =
+                static_cast<unsigned short>((io_cq_head + 1) % active_queue_depth);
             if (io_cq_head == 0)
                 io_cq_phase ^= 1;
 
@@ -730,8 +751,9 @@ namespace {
                        offset);
         }
 
-        bool set_prp(command& value, uint64_t physical, unsigned length) {
-            return nvme_protocol::set_prp(value, physical, length);
+        bool set_prp(command& value, uint64_t physical, unsigned length,
+                     uint64_t prp_list = UINT64_MAX) {
+            return nvme_protocol::set_prp(value, physical, length, prp_list);
         }
 
         void set_address(unsigned offset, unsigned long long address) {
@@ -762,11 +784,16 @@ namespace {
             if (!wait_ready(false, false))
                 return false;
 
-            if (!nvme_protocol::valid_queue_depth(
-                    queue_depth, static_cast<unsigned>((capability & 0xffffu) + 1u)))
+            const unsigned supported = static_cast<unsigned>((capability & 0xffffu) + 1u);
+            const unsigned selected =
+                supported < max_queue_depth ? supported : max_queue_depth;
+
+            if (!nvme_protocol::valid_queue_depth(selected, supported))
                 return false;
 
-            write32(0x24, (queue_depth - 1) << 16 | (queue_depth - 1));
+            active_queue_depth = selected;
+
+            write32(0x24, (active_queue_depth - 1) << 16 | (active_queue_depth - 1));
             set_address(0x28, admin_sq.physical());
             set_address(0x30, admin_cq.physical());
             write32(0x14, (4u << 20) | (6u << 16) | 1u);
@@ -782,7 +809,7 @@ namespace {
 
             entries[admin_sq_tail] = value;
             admin_sq_tail =
-                static_cast<unsigned short>((admin_sq_tail + 1) % queue_depth);
+                static_cast<unsigned short>((admin_sq_tail + 1) % active_queue_depth);
 
             doorbell(0, false, admin_sq_tail);
         }
@@ -796,8 +823,8 @@ namespace {
                 if (((dw3 >> 16) & 1) == admin_cq_phase) {
                     const unsigned status = (dw3 >> 17) & 0x7ff;
 
-                    admin_cq_head =
-                        static_cast<unsigned short>((admin_cq_head + 1) % queue_depth);
+                    admin_cq_head = static_cast<unsigned short>((admin_cq_head + 1) %
+                                                                active_queue_depth);
                     if (admin_cq_head == 0)
                         admin_cq_phase ^= 1;
 
@@ -1012,7 +1039,7 @@ namespace {
             command cq{};
 
             cq.dword[0] = admin_create_io_cq | (static_cast<unsigned>(admin_cid++) << 16);
-            cq.dword[10] = 1 | ((queue_depth - 1) << 16);
+            cq.dword[10] = 1 | ((active_queue_depth - 1) << 16);
 
             // IEN only when a usable hardware interrupt exists (INTx or
             // MSI-X); the timer fallback services the queue from its
@@ -1032,7 +1059,7 @@ namespace {
             command sq{};
 
             sq.dword[0] = admin_create_io_sq | (static_cast<unsigned>(admin_cid++) << 16);
-            sq.dword[10] = 1 | ((queue_depth - 1) << 16);
+            sq.dword[10] = 1 | ((active_queue_depth - 1) << 16);
             sq.dword[11] = 1 | (1u << 16);
 
             submit_admin(sq, io_sq.physical());
@@ -1058,6 +1085,9 @@ namespace {
             if (!valid_transfer(value, validation_buffer, request.length(),
                                 request.offset()))
                 return -22;
+
+            if (active_queue_depth == 0 || io_queue_used() + 1 >= active_queue_depth)
+                return -16;
 
             for (async_request& pending : async_requests) {
                 if (pending.used)
@@ -1090,8 +1120,10 @@ namespace {
 
                 pending.direct_dma = direct;
 
-                if (!direct && !pending.bounce.allocate(
-                                   nvme_protocol::page_count(request.length()))) {
+                uint64_t prp_list = UINT64_MAX;
+
+                if (!direct &&
+                    !prepare_bounce(pending.bounce, request.length(), prp_list)) {
                     pending = {};
 
                     return -12;
@@ -1122,7 +1154,7 @@ namespace {
                 command_value.dword[1] = value.id;
 
                 if (!direct && !set_prp(command_value, pending.bounce.physical(),
-                                        request.length())) {
+                                        request.length(), prp_list)) {
                     pending.bounce.release();
 
                     pending = {};
@@ -1498,11 +1530,39 @@ namespace {
             return true;
         }
 
+        bool prepare_bounce(dma& bounce, uint32_t length, uint64_t& prp_list) {
+            const uint32_t pages = nvme_protocol::page_count(length);
+
+            const bool list = pages > 2;
+
+            if (!bounce.allocate(pages + (list ? 1u : 0u)))
+                return false;
+
+            prp_list = UINT64_MAX;
+
+            if (list) {
+                auto* entries = reinterpret_cast<uint64_t*>(
+                    static_cast<unsigned char*>(bounce.data()) +
+                    static_cast<astia::usz>(pages) * astia::mm::page_size);
+
+                for (uint32_t i = 1; i < pages; ++i) {
+                    entries[i - 1] = bounce.physical() +
+                                     static_cast<uint64_t>(i) * astia::mm::page_size;
+                }
+
+                prp_list = bounce.physical() +
+                           static_cast<uint64_t>(pages) * astia::mm::page_size;
+            }
+
+            return true;
+        }
+
         void submit_io(command& value) {
             auto* entries = static_cast<command*>(io_sq.data());
 
             entries[io_sq_tail] = value;
-            io_sq_tail = static_cast<unsigned short>((io_sq_tail + 1) % queue_depth);
+            io_sq_tail =
+                static_cast<unsigned short>((io_sq_tail + 1) % active_queue_depth);
 
             doorbell(1, false, io_sq_tail);
         }
@@ -1688,13 +1748,15 @@ namespace {
                     return -14;
                 }
 
+                uint64_t prp_list = UINT64_MAX;
+
                 direct = nvme_protocol::fits_one_page(physical, length);
                 if (!direct) {
                     astia::proc::unpin(token);
 
                     token = nullptr;
 
-                    if (!pending->bounce.allocate(nvme_protocol::page_count(length))) {
+                    if (!prepare_bounce(pending->bounce, length, prp_list)) {
                         end_sync(cid);
 
                         return -12;
@@ -1708,7 +1770,7 @@ namespace {
                 request.dword[0] = io_read | (static_cast<unsigned>(cid) << 16);
                 request.dword[1] = value.id;
 
-                if (!set_prp(request, physical, length)) {
+                if (!set_prp(request, physical, length, prp_list)) {
                     end_sync(cid);
 
                     if (token != nullptr)
@@ -1775,12 +1837,15 @@ namespace {
                 }
 
                 const bool direct = nvme_protocol::fits_one_page(physical, length);
+
+                uint64_t prp_list = UINT64_MAX;
+
                 if (!direct) {
                     astia::proc::unpin(token);
 
                     token = nullptr;
 
-                    if (!pending->bounce.allocate(nvme_protocol::page_count(length))) {
+                    if (!prepare_bounce(pending->bounce, length, prp_list)) {
                         end_sync(cid);
 
                         return -12;
@@ -1801,7 +1866,7 @@ namespace {
                 request.dword[0] = io_write | (static_cast<unsigned>(cid) << 16);
                 request.dword[1] = value.id;
 
-                if (!set_prp(request, physical, length)) {
+                if (!set_prp(request, physical, length, prp_list)) {
                     end_sync(cid);
 
                     if (token != nullptr)
@@ -2026,6 +2091,20 @@ namespace {
 
             return -ENOTTY;
         }
+
+        // Not marked `override`: standalone module CI may build against a
+        // kernel checkout that predates blkdev::max_transfer(). On kernels
+        // that declare it, the signature still overrides the virtual method.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+#endif
+        astia::u32 max_transfer() const {
+            return nvme_protocol::max_transfer;
+        }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
         protected:
         long read_blocks(void* buffer, astia::u32 length, astia::u64 offset) override {
