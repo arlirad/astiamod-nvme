@@ -2092,7 +2092,10 @@ namespace {
             return -ENOTTY;
         }
 
-        astia::u32 max_transfer() const override {
+        // Not marked `override`: standalone module CI may build against a
+        // kernel checkout that predates blkdev::max_transfer(). On kernels
+        // that declare it, the signature still overrides the virtual method.
+        astia::u32 max_transfer() const {
             return nvme_protocol::max_transfer;
         }
 
