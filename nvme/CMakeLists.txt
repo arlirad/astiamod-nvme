@@ -29,7 +29,7 @@ function(astia_nvme_add_variant target output)
                 OUTPUT ${output}
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/nvme.cpp
                 COMPILE_OPTIONS
-                        -std=c++20 -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-exceptions -fno-rtti -fno-use-cxa-atexit -fno-unwind-tables
+                        -std=c++20 -O2 -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-exceptions -fno-rtti -fno-use-cxa-atexit -fno-unwind-tables
                         -fno-exceptions -fno-rtti -fno-threadsafe-statics
                         -fno-stack-protector -fno-omit-frame-pointer -mno-red-zone
                         -mcmodel=large -fno-asynchronous-unwind-tables -fno-use-cxa-atexit
