@@ -2095,9 +2095,16 @@ namespace {
         // Not marked `override`: standalone module CI may build against a
         // kernel checkout that predates blkdev::max_transfer(). On kernels
         // that declare it, the signature still overrides the virtual method.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+#endif
         astia::u32 max_transfer() const {
             return nvme_protocol::max_transfer;
         }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
         protected:
         long read_blocks(void* buffer, astia::u32 length, astia::u64 offset) override {
