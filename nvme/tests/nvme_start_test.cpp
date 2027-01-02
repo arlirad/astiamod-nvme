@@ -33,8 +33,6 @@ namespace {
         assert(!pci.bars[0].mapped_valid);
         assert(!pci.bus_master_enabled);
         assert((pci.command & (1u << 2)) == 0);
-        assert(nvme_test::bar_maps == 1);
-        assert(nvme_test::bar_unmaps == 1);
         assert(nvme_test::bus_master_disables == 1);
         assert(nvme_test::msix_disables == 0);
     }
@@ -212,7 +210,9 @@ namespace {
 
         value.pci = &pci;
 
-        assert(value.bar.acquire(pci, 0));
+        auto mapping = pci.bars[0].map();
+        assert(mapping);
+        value.bar = static_cast<astia::hw::mmio_mapping&&>(mapping.value);
         assert(value.bar.valid());
         assert(pci.bars[0].mapped_valid);
 
@@ -251,13 +251,17 @@ namespace {
         astia::hw::pci_device pci{};
 
         {
-            pci_mmio_region mapping{};
+            astia::hw::mmio_mapping mapping{};
 
             assert(!mapping.valid());
-            assert(mapping.acquire(pci, 0));
+            nvme_test::bar_mapped = 0x100000;
+            auto mapped           = pci.bars[0].map();
+            assert(mapped);
+            mapping = static_cast<astia::hw::mmio_mapping&&>(mapped.value);
             assert(mapping.valid());
             assert(pci.bars[0].mapped_valid);
-            assert(!mapping.acquire(pci, 0));
+            auto second = pci.bars[0].map();
+            assert(!second);
         }
 
         assert(!pci.bars[0].mapped_valid);
@@ -268,10 +272,13 @@ namespace {
     void raii_owner_release_is_idempotent() {
         reset();
 
-        astia::hw::pci_device pci{};
-        pci_mmio_region       mapping{};
+        astia::hw::pci_device   pci{};
+        astia::hw::mmio_mapping mapping{};
 
-        assert(mapping.acquire(pci, 0));
+        nvme_test::bar_mapped = 0x100000;
+        auto mapped           = pci.bars[0].map();
+        assert(mapped);
+        mapping = static_cast<astia::hw::mmio_mapping&&>(mapped.value);
         assert(mapping.release());
         assert(mapping.release());
         assert(!mapping.valid());

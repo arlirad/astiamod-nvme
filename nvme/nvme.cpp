@@ -45,7 +45,7 @@ namespace {
 
     using dma = astia::mm::dma_buffer;
 
-    using astia::hw::pci_mmio_region;
+    using astia::hw::mmio_mapping;
 
     using command = nvme_protocol::command;
 
@@ -127,7 +127,7 @@ namespace {
         unsigned                  stale_completions  = 0;
         unsigned                  interrupt_line     = 0;
         astia::hw::pci_msix_route msix_route{};
-        pci_mmio_region           bar;
+        mmio_mapping              bar;
         astia::u32                cid_generation = 0;
         retired_cid               retired_cids[max_retired_cids]{};
         unsigned                  retired_cid_count = 0;
@@ -1291,19 +1291,22 @@ namespace {
                 }
             } guard{*this};
 
-            if (!bar.acquire(*pci, 0))
+            auto mapping = pci->bars[0].map();
+            if (!mapping)
                 return false;
 
-            const unsigned long long mapped = bar.base();
+            bar = static_cast<astia::hw::mmio_mapping&&>(mapping.value);
+
+            auto*                    mapped = bar.base();
             const unsigned long long size   = bar.length();
 
-            if (mapped == 0 || size < register_space)
+            if (mapped == nullptr || size < register_space)
                 return false;
 
             if (!astia::hw::pci_disable_msix(*pci))
                 return false;
 
-            registers  = reinterpret_cast<volatile unsigned char*>(mapped);
+            registers  = static_cast<volatile unsigned char*>(mapped);
             capability = read64(0);
 
             if (((capability >> 48) & 0xf) != 0)
@@ -1903,8 +1906,8 @@ namespace {
         }
 
         astia::core::task<astia::i64> probe(const astia::hw::device_info& info) override {
-            astia::u64 token = astia::atomic_ref<astia::u64>(_teardown_token)
-                                   .load(astia::memory_order::acquire);
+            astia::u64       token = astia::atomic_ref<astia::u64>(_teardown_token)
+                                         .load(astia::memory_order::acquire);
             const astia::u64 state = teardown_state(token);
             if (state == teardown_complete &&
                 !astia::atomic_ref<astia::u64>(_teardown_token)
@@ -1986,8 +1989,8 @@ namespace {
         }
 
         astia::core::task<void> remove(const astia::hw::device_info&) override {
-            astia::u64 expected = astia::atomic_ref<astia::u64>(_teardown_token)
-                                      .load(astia::memory_order::acquire);
+            astia::u64       expected = astia::atomic_ref<astia::u64>(_teardown_token)
+                                            .load(astia::memory_order::acquire);
             const astia::u64 generation =
                 teardown_generation(expected) == teardown_generation_mask
                     ? 1
