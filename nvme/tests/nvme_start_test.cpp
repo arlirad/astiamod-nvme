@@ -211,8 +211,11 @@ namespace {
         value.pci = &pci;
 
         auto mapping = pci.bars[0].map();
+
         assert(mapping);
+
         value.bar = static_cast<astia::hw::mmio_mapping&&>(mapping.value);
+
         assert(value.bar.valid());
         assert(pci.bars[0].mapped_valid);
 
@@ -254,13 +257,20 @@ namespace {
             astia::hw::mmio_mapping mapping{};
 
             assert(!mapping.valid());
+
             nvme_test::bar_mapped = 0x100000;
-            auto mapped           = pci.bars[0].map();
+
+            auto mapped = pci.bars[0].map();
+
             assert(mapped);
+
             mapping = static_cast<astia::hw::mmio_mapping&&>(mapped.value);
+
             assert(mapping.valid());
             assert(pci.bars[0].mapped_valid);
+
             auto second = pci.bars[0].map();
+
             assert(!second);
         }
 
@@ -276,9 +286,13 @@ namespace {
         astia::hw::mmio_mapping mapping{};
 
         nvme_test::bar_mapped = 0x100000;
-        auto mapped           = pci.bars[0].map();
+
+        auto mapped = pci.bars[0].map();
+
         assert(mapped);
+
         mapping = static_cast<astia::hw::mmio_mapping&&>(mapped.value);
+
         assert(mapping.release());
         assert(mapping.release());
         assert(!mapping.valid());

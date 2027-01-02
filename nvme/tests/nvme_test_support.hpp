@@ -213,11 +213,13 @@ namespace astia::hw {
             return true;
 
         ++nvme_test::bar_unmaps;
+
         if (!nvme_test::unmap_bar_result)
             return false;
 
         if (nvme_test::mapped_bar != nullptr)
             nvme_test::mapped_bar->mapped_valid = false;
+
         nvme_test::mapped_bar = nullptr;
 
         physical_     = 0;
@@ -233,6 +235,7 @@ namespace astia::hw {
 
     optional<mmio_mapping> mmio_mapping::map_pci(u64 physical, usz length, bool) {
         mmio_mapping mapping{};
+
         mapping.physical_     = physical;
         mapping.mapped_base_  = nvme_test::bar_mapped;
         mapping.virtual_base_ = nvme_test::bar_mapped;
@@ -248,9 +251,11 @@ namespace astia::hw {
             nvme_test::bar_mapped == 0 || nvme_test::bar_size == 0)
             return error_t::ebusy;
 
-        auto& bar             = const_cast<pci_bar&>(*this);
+        auto& bar = const_cast<pci_bar&>(*this);
+
         bar.mapped_valid      = true;
         nvme_test::mapped_bar = &bar;
+
         ++nvme_test::bar_maps;
 
         return mmio_mapping::map_pci(address, nvme_test::bar_size, prefetchable);

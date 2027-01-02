@@ -1297,8 +1297,9 @@ namespace {
 
             bar = static_cast<astia::hw::mmio_mapping&&>(mapping.value);
 
-            auto*                    mapped = bar.base();
-            const unsigned long long size   = bar.length();
+            auto* mapped = bar.base();
+
+            const unsigned long long size = bar.length();
 
             if (mapped == nullptr || size < register_space)
                 return false;
@@ -1906,8 +1907,8 @@ namespace {
         }
 
         astia::core::task<astia::i64> probe(const astia::hw::device_info& info) override {
-            astia::u64       token = astia::atomic_ref<astia::u64>(_teardown_token)
-                                         .load(astia::memory_order::acquire);
+            astia::u64 token = astia::atomic_ref<astia::u64>(_teardown_token)
+                                   .load(astia::memory_order::acquire);
             const astia::u64 state = teardown_state(token);
             if (state == teardown_complete &&
                 !astia::atomic_ref<astia::u64>(_teardown_token)
@@ -1989,8 +1990,8 @@ namespace {
         }
 
         astia::core::task<void> remove(const astia::hw::device_info&) override {
-            astia::u64       expected = astia::atomic_ref<astia::u64>(_teardown_token)
-                                            .load(astia::memory_order::acquire);
+            astia::u64 expected = astia::atomic_ref<astia::u64>(_teardown_token)
+                                      .load(astia::memory_order::acquire);
             const astia::u64 generation =
                 teardown_generation(expected) == teardown_generation_mask
                     ? 1
