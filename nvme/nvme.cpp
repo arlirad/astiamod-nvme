@@ -1,6 +1,7 @@
 #include <astia/arch/cpu.hpp>
 #include <astia/atomic.hpp>
 #include <astia/core/name.hpp>
+#include <astia/core/spinlock.hpp>
 #include <astia/core/task.hpp>
 #include <astia/dev/blk/blkdev.hpp>
 #include <astia/dev/device_file.hpp>
@@ -20,6 +21,7 @@
 
 namespace {
     using astia::operator""_ms;
+    using astia::operator""_s;
     using nvme_logs       = astia::log::context<"nvme">;
     using nvme_controller = nvme_logs::child<"controller">;
     using nvme_queue      = nvme_logs::child<"queue">;
@@ -28,7 +30,8 @@ namespace {
 } // namespace
 
 namespace {
-    constexpr unsigned queue_depth        = 16;
+    constexpr unsigned max_queue_depth    = 64;
+    constexpr auto     async_timeout      = 30_s;
     constexpr unsigned timeout_spins      = 4000000;
     constexpr unsigned admin_identify     = 0x06;
     constexpr unsigned admin_create_io_cq = 0x05;
@@ -36,7 +39,7 @@ namespace {
     constexpr unsigned io_flush           = 0x00;
     constexpr unsigned io_write           = 0x01;
     constexpr unsigned io_read            = 0x02;
-    constexpr unsigned max_async_requests = 4;
+    constexpr unsigned max_async_requests = max_queue_depth - 1;
     constexpr unsigned max_sync_requests  = 4;
     constexpr unsigned max_retired_cids   = 32;
     constexpr unsigned max_namespaces     = 16;
@@ -60,6 +63,104 @@ namespace {
         unsigned short cid         = 0;
         unsigned       status      = 0;
         dma            bounce;
+    };
+
+    /// Recursive IRQ-safe lock for the controller's request/completion state.
+    /// The request queue may drive one target from concurrent service passes
+    /// on different CPUs, and the MSI-X handler can consume completions at the
+    /// same time; every field shared by those paths must be serialized so a
+    /// CID, queue slot, doorbell or completion is never reused concurrently.
+    class controller_lock {
+        public:
+        void acquire() {
+            const astia::u32 cpu = astia::arch::cpu::current_index();
+
+            if (_depth != 0 && _owner == cpu) {
+                ++_depth;
+
+                return;
+            }
+
+            const bool was_open = astia::arch::cpu::check_interrupts();
+            if (was_open)
+                astia::arch::cpu::nointerrupts();
+
+            _lock.lock();
+
+            _owner    = cpu;
+            _depth    = 1;
+            _was_open = was_open;
+        }
+
+        bool try_acquire() {
+            const astia::u32 cpu = astia::arch::cpu::current_index();
+
+            if (_depth != 0 && _owner == cpu) {
+                ++_depth;
+
+                return true;
+            }
+
+            const bool was_open = astia::arch::cpu::check_interrupts();
+            if (was_open)
+                astia::arch::cpu::nointerrupts();
+
+            if (!_lock.try_lock()) {
+                if (was_open)
+                    astia::arch::cpu::interrupts();
+
+                return false;
+            }
+
+            _owner    = cpu;
+            _depth    = 1;
+            _was_open = was_open;
+
+            return true;
+        }
+
+        void release() {
+            if (_depth == 0)
+                return;
+
+            --_depth;
+
+            if (_depth != 0)
+                return;
+
+            _owner = ~astia::u32{0};
+
+            _lock.unlock();
+
+            if (_was_open)
+                astia::arch::cpu::interrupts();
+        }
+
+        private:
+        astia::core::spinlock _lock{};
+        astia::u32            _owner    = ~astia::u32{0};
+        astia::u32            _depth    = 0;
+        bool                  _was_open = false;
+    };
+
+    class controller_guard {
+        public:
+        explicit controller_guard(controller_lock& lock) : controller_guard(lock, true) {}
+
+        controller_guard(controller_lock& lock, bool acquire) : _lock(lock) {
+            if (acquire)
+                _lock.acquire();
+        }
+
+        ~controller_guard() {
+            _lock.release();
+        }
+
+        controller_guard(const controller_guard&)            = delete;
+        controller_guard& operator=(const controller_guard&) = delete;
+
+        private:
+        controller_lock& _lock;
     };
 
     struct controller;
@@ -96,11 +197,13 @@ namespace {
     };
 
     struct controller : astia::dev::irqable {
-        astia::hw::pci_device*    pci             = nullptr;
-        volatile unsigned char*   registers       = nullptr;
-        unsigned long long        capability      = 0;
-        unsigned                  doorbell_stride = 4;
-        unsigned                  namespace_count = 0;
+        controller_lock           sync{};
+        astia::hw::pci_device*    pci                = nullptr;
+        volatile unsigned char*   registers          = nullptr;
+        unsigned long long        capability         = 0;
+        unsigned                  doorbell_stride    = 4;
+        unsigned                  active_queue_depth = max_queue_depth;
+        unsigned                  namespace_count    = 0;
         char                      path_base[32]{};
         namespace_device          namespaces[max_namespaces]{};
         unsigned short            admin_sq_tail      = 0;
@@ -424,7 +527,26 @@ namespace {
             }
         }
 
+        unsigned io_queue_used() const {
+            unsigned used = 0;
+
+            for (const async_request& pending : async_requests) {
+                if (pending.used)
+                    ++used;
+            }
+
+            for (const sync_request& pending : sync_requests) {
+                if (pending.used)
+                    ++used;
+            }
+
+            return used;
+        }
+
         bool begin_sync(unsigned short& cid) {
+            if (active_queue_depth == 0 || io_queue_used() + 1 >= active_queue_depth)
+                return false;
+
             for (sync_request& pending : sync_requests) {
                 if (pending.used)
                     continue;
@@ -477,7 +599,8 @@ namespace {
         }
 
         void retire_io_completion() {
-            io_cq_head = static_cast<unsigned short>((io_cq_head + 1) % queue_depth);
+            io_cq_head =
+                static_cast<unsigned short>((io_cq_head + 1) % active_queue_depth);
             if (io_cq_head == 0)
                 io_cq_phase ^= 1;
 
@@ -563,6 +686,8 @@ namespace {
         }
 
         bool recover_controller() {
+            controller_guard guard{sync};
+
             last_reset_stopped = false;
 
             if (recovering)
@@ -626,8 +751,9 @@ namespace {
                        offset);
         }
 
-        bool set_prp(command& value, uint64_t physical, unsigned length) {
-            return nvme_protocol::set_prp(value, physical, length);
+        bool set_prp(command& value, uint64_t physical, unsigned length,
+                     uint64_t prp_list = UINT64_MAX) {
+            return nvme_protocol::set_prp(value, physical, length, prp_list);
         }
 
         void set_address(unsigned offset, unsigned long long address) {
@@ -658,11 +784,16 @@ namespace {
             if (!wait_ready(false, false))
                 return false;
 
-            if (!nvme_protocol::valid_queue_depth(
-                    queue_depth, static_cast<unsigned>((capability & 0xffffu) + 1u)))
+            const unsigned supported = static_cast<unsigned>((capability & 0xffffu) + 1u);
+            const unsigned selected =
+                supported < max_queue_depth ? supported : max_queue_depth;
+
+            if (!nvme_protocol::valid_queue_depth(selected, supported))
                 return false;
 
-            write32(0x24, (queue_depth - 1) << 16 | (queue_depth - 1));
+            active_queue_depth = selected;
+
+            write32(0x24, (active_queue_depth - 1) << 16 | (active_queue_depth - 1));
             set_address(0x28, admin_sq.physical());
             set_address(0x30, admin_cq.physical());
             write32(0x14, (4u << 20) | (6u << 16) | 1u);
@@ -678,7 +809,7 @@ namespace {
 
             entries[admin_sq_tail] = value;
             admin_sq_tail =
-                static_cast<unsigned short>((admin_sq_tail + 1) % queue_depth);
+                static_cast<unsigned short>((admin_sq_tail + 1) % active_queue_depth);
 
             doorbell(0, false, admin_sq_tail);
         }
@@ -692,8 +823,8 @@ namespace {
                 if (((dw3 >> 16) & 1) == admin_cq_phase) {
                     const unsigned status = (dw3 >> 17) & 0x7ff;
 
-                    admin_cq_head =
-                        static_cast<unsigned short>((admin_cq_head + 1) % queue_depth);
+                    admin_cq_head = static_cast<unsigned short>((admin_cq_head + 1) %
+                                                                active_queue_depth);
                     if (admin_cq_head == 0)
                         admin_cq_phase ^= 1;
 
@@ -874,24 +1005,32 @@ namespace {
         }
 
         bool flush(namespace_device& value) {
-            if (!started || failed || value.owner != this)
-                return false;
-
             unsigned short cid = 0;
 
-            if (!begin_sync(cid))
-                return false;
+            {
+                controller_guard guard{sync};
 
-            command request{};
+                if (!started || failed || value.owner != this)
+                    return false;
 
-            request.dword[0] = io_flush | (static_cast<unsigned>(cid) << 16);
-            request.dword[1] = value.id;
+                if (!begin_sync(cid))
+                    return false;
 
-            submit_io(request);
+                command request{};
+
+                request.dword[0] = io_flush | (static_cast<unsigned>(cid) << 16);
+                request.dword[1] = value.id;
+
+                submit_io(request);
+            }
 
             const unsigned status = poll_io(cid);
 
-            (void) finish_sync(cid);
+            {
+                controller_guard guard{sync};
+
+                (void) finish_sync(cid);
+            }
 
             return status == 0;
         }
@@ -900,7 +1039,7 @@ namespace {
             command cq{};
 
             cq.dword[0] = admin_create_io_cq | (static_cast<unsigned>(admin_cid++) << 16);
-            cq.dword[10] = 1 | ((queue_depth - 1) << 16);
+            cq.dword[10] = 1 | ((active_queue_depth - 1) << 16);
 
             // IEN only when a usable hardware interrupt exists (INTx or
             // MSI-X); the timer fallback services the queue from its
@@ -920,7 +1059,7 @@ namespace {
             command sq{};
 
             sq.dword[0] = admin_create_io_sq | (static_cast<unsigned>(admin_cid++) << 16);
-            sq.dword[10] = 1 | ((queue_depth - 1) << 16);
+            sq.dword[10] = 1 | ((active_queue_depth - 1) << 16);
             sq.dword[11] = 1 | (1u << 16);
 
             submit_admin(sq, io_sq.physical());
@@ -929,6 +1068,8 @@ namespace {
         }
 
         int submit_async(namespace_device& value, astia::io::request& request) {
+            controller_guard guard{sync};
+
             if (quiescing || !started || failed)
                 return -19;
 
@@ -945,6 +1086,9 @@ namespace {
                                 request.offset()))
                 return -22;
 
+            if (active_queue_depth == 0 || io_queue_used() + 1 >= active_queue_depth)
+                return -16;
+
             for (async_request& pending : async_requests) {
                 if (pending.used)
                     continue;
@@ -956,8 +1100,13 @@ namespace {
                 pending.hardware_done = false;
                 pending.generation    = ++cid_generation;
 
+                // Poll frequently so completions do not wait for a timer tick,
+                // but give a queued device request a real controller timeout.
+                // The poll cadence is not a valid failure deadline: under SMP,
+                // normal queueing can keep a 64 KiB write outstanding for more
+                // than one millisecond.
                 request.poll_interval_ns(1_ms);
-                request.timeout_ns(1_ms);
+                request.timeout_ns(async_timeout);
 
                 pending.cid = allocate_cid();
 
@@ -971,8 +1120,10 @@ namespace {
 
                 pending.direct_dma = direct;
 
-                if (!direct && !pending.bounce.allocate(
-                                   nvme_protocol::page_count(request.length()))) {
+                uint64_t prp_list = UINT64_MAX;
+
+                if (!direct &&
+                    !prepare_bounce(pending.bounce, request.length(), prp_list)) {
                     pending = {};
 
                     return -12;
@@ -1003,7 +1154,7 @@ namespace {
                 command_value.dword[1] = value.id;
 
                 if (!direct && !set_prp(command_value, pending.bounce.physical(),
-                                        request.length())) {
+                                        request.length(), prp_list)) {
                     pending.bounce.release();
 
                     pending = {};
@@ -1027,7 +1178,8 @@ namespace {
         }
 
         int cancel_async(astia::io::request& request, bool retain) {
-            async_request* found = find_async_by_request(request);
+            controller_guard guard{sync};
+            async_request*   found = find_async_by_request(request);
             if (found == nullptr)
                 return -2;
 
@@ -1072,6 +1224,8 @@ namespace {
         }
 
         int poll_async(astia::io::request& request) {
+            controller_guard guard{sync};
+
             if (quiescing)
                 return 0;
 
@@ -1106,46 +1260,59 @@ namespace {
         }
 
         bool complete_async(astia::io::request& request, long& result) {
-            for (async_request& pending : async_requests) {
-                if (!pending.used || pending.request != &request || !pending.completed ||
-                    !(pending.hardware_done || pending.quarantined))
-                    continue;
+            bool matched     = false;
+            bool release_now = false;
 
-                result = pending.result;
+            {
+                controller_guard guard{sync};
 
-                if (result >= 0 && !pending.direct_dma &&
-                    request.direction() == astia::io::direction::input) {
-                    astia::mm::kernel_mapping mapping;
-                    void*                     destination = nullptr;
+                for (async_request& pending : async_requests) {
+                    if (!pending.used || pending.request != &request ||
+                        !pending.completed ||
+                        !(pending.hardware_done || pending.quarantined))
+                        continue;
 
-                    if (!request.map_buffer(mapping, destination)) {
-                        result = -12;
-                    }
-                    else {
-                        auto* source =
-                            static_cast<const unsigned char*>(pending.bounce.data());
+                    result = pending.result;
 
-                        for (unsigned i = 0; i < request.length(); ++i) {
-                            static_cast<unsigned char*>(destination)[i] = source[i];
+                    if (result >= 0 && !pending.direct_dma &&
+                        request.direction() == astia::io::direction::input) {
+                        astia::mm::kernel_mapping mapping;
+                        void*                     destination = nullptr;
+
+                        if (!request.map_buffer(mapping, destination)) {
+                            result = -12;
+                        }
+                        else {
+                            auto* source =
+                                static_cast<const unsigned char*>(pending.bounce.data());
+
+                            for (unsigned i = 0; i < request.length(); ++i) {
+                                static_cast<unsigned char*>(destination)[i] = source[i];
+                            }
                         }
                     }
+
+                    if (pending.quarantined)
+                        pending.request = nullptr;
+                    else if (!release_async_slot(pending))
+                        pending.request = nullptr;
+
+                    release_now = release_pending;
+                    matched     = true;
+
+                    break;
                 }
-
-                if (pending.quarantined)
-                    pending.request = nullptr;
-                else if (!release_async_slot(pending))
-                    pending.request = nullptr;
-
-                if (release_pending)
-                    release();
-
-                return true;
             }
 
-            return false;
+            if (release_now)
+                release();
+
+            return matched;
         }
 
         void service_async() {
+            controller_guard sync_guard{sync};
+
             if (quiescing || recovering)
                 return;
 
@@ -1167,6 +1334,17 @@ namespace {
         // deasserts INTx (or retires the MSI-X vector), so the handler only
         // drains the completion queue.
         void handle_interrupt() {
+            if (!started || quiescing || recovering)
+                return;
+
+            if (!sync.try_acquire()) {
+                interrupt_pending = true;
+
+                return;
+            }
+
+            controller_guard guard{sync, false};
+
             if (!started || quiescing || recovering)
                 return;
 
@@ -1271,6 +1449,8 @@ namespace {
         }
 
         bool start() {
+            controller_guard lock_guard{sync};
+
             quiescing          = false;
             failed             = false;
             quiesce_safe       = true;
@@ -1354,11 +1534,39 @@ namespace {
             return true;
         }
 
+        bool prepare_bounce(dma& bounce, uint32_t length, uint64_t& prp_list) {
+            const uint32_t pages = nvme_protocol::page_count(length);
+
+            const bool list = pages > 2;
+
+            if (!bounce.allocate(pages + (list ? 1u : 0u)))
+                return false;
+
+            prp_list = UINT64_MAX;
+
+            if (list) {
+                auto* entries = reinterpret_cast<uint64_t*>(
+                    static_cast<unsigned char*>(bounce.data()) +
+                    static_cast<astia::usz>(pages) * astia::mm::page_size);
+
+                for (uint32_t i = 1; i < pages; ++i) {
+                    entries[i - 1] = bounce.physical() +
+                                     static_cast<uint64_t>(i) * astia::mm::page_size;
+                }
+
+                prp_list = bounce.physical() +
+                           static_cast<uint64_t>(pages) * astia::mm::page_size;
+            }
+
+            return true;
+        }
+
         void submit_io(command& value) {
             auto* entries = static_cast<command*>(io_sq.data());
 
             entries[io_sq_tail] = value;
-            io_sq_tail = static_cast<unsigned short>((io_sq_tail + 1) % queue_depth);
+            io_sq_tail =
+                static_cast<unsigned short>((io_sq_tail + 1) % active_queue_depth);
 
             doorbell(1, false, io_sq_tail);
         }
@@ -1421,21 +1629,39 @@ namespace {
         unsigned poll_io(unsigned short cid) {
             unsigned status = 0;
 
+            // The controller lock is released between attempts so other
+            // CPUs and the completion IRQ can make progress while this
+            // thread waits.  Each service pass takes the lock only for its
+            // own completion-queue work.
+
+            bool hardware_irq = false;
+
+            {
+                controller_guard guard{sync};
+
+                hardware_irq = msix_active || (irq_claimed && !source()->polled());
+            }
+
             // Fast window: poll the queue directly.  A fast device answers
             // here and the request costs no interrupt round trip.
             constexpr unsigned poll_window = 4096;
 
             for (unsigned spin = 0; spin < poll_window; ++spin) {
-                if (service_once(cid, status))
-                    return status;
+                {
+                    controller_guard guard{sync};
+
+                    if (service_once(cid, status))
+                        return status;
+                }
 
                 astia::arch::cpu::relax();
             }
 
             // Slow window: wait for the completion interrupt when it can be
-            // delivered here.  cli / check / sti;hlt keeps the wakeup from
-            // being lost between the check and the halt.
-            if ((msix_active || irq_claimed) && astia::arch::cpu::check_interrupts() &&
+            // delivered here.  The wakeup is checked under the controller
+            // lock before halting so it cannot be lost between the check and
+            // the halt.
+            if (hardware_irq && astia::arch::cpu::check_interrupts() &&
                 !astia::arch::cpu::in_interrupt()) {
                 // Each halt returns on the next interrupt: the completion
                 // itself, or the periodic LAPIC tick that bounds the wait
@@ -1444,104 +1670,144 @@ namespace {
                 constexpr unsigned halt_window = 32;
 
                 for (unsigned spin = 0; spin < halt_window; ++spin) {
-                    astia::arch::cpu::nointerrupts();
+                    bool done = false;
 
-                    const bool done = take_sync_completion(cid, status);
+                    {
+                        controller_guard guard{sync};
 
-                    astia::arch::cpu::interrupts();
+                        done = take_sync_completion(cid, status);
+
+                        if (!done) {
+                            unsigned dw3 = 0;
+
+                            if (peek_io_completion(1, dw3))
+                                consume_io_completion(dw3);
+
+                            done = take_sync_completion(cid, status);
+                        }
+                    }
 
                     if (done)
                         return status;
 
                     astia::arch::cpu::halt();
 
-                    if (service_once(cid, status))
-                        return status;
+                    {
+                        controller_guard guard{sync};
+
+                        if (service_once(cid, status))
+                            return status;
+                    }
                 }
             }
 
             // Last resort: keep polling until the timeout.
             for (unsigned spin = 0; spin < timeout_spins; ++spin) {
-                if (service_once(cid, status))
-                    return status;
+                {
+                    controller_guard guard{sync};
+
+                    if (service_once(cid, status))
+                        return status;
+                }
 
                 astia::arch::cpu::relax();
             }
 
-            (void) timeout_sync(cid);
+            {
+                controller_guard guard{sync};
+
+                (void) timeout_sync(cid);
+            }
 
             return ~0u;
         }
 
         long read(namespace_device& value, void* buffer, unsigned length,
                   unsigned long long offset) {
-            if (!valid_transfer(value, buffer, length, offset))
-                return -5;
-
             unsigned short cid = 0;
 
-            if (!begin_sync(cid))
-                return -16;
+            astia::u64 physical = 0;
 
-            sync_request*          pending  = find_sync(cid);
-            astia::u64             physical = 0;
-            astia::proc::user_pin* token    = nullptr;
+            bool direct = false;
 
-            // The block cache hands this path kernel buffers as well as
-            // user ranges; the range check keeps the two apart.
-            if (!astia::proc::pin_user_write(buffer, length, &physical, &token, true)) {
-                end_sync(cid);
+            astia::proc::user_pin* token = nullptr;
 
-                return -14;
-            }
+            {
+                controller_guard guard{sync};
 
-            const bool direct = nvme_protocol::fits_one_page(physical, length);
-            if (!direct) {
-                astia::proc::unpin(token);
+                if (!valid_transfer(value, buffer, length, offset))
+                    return -5;
 
-                token = nullptr;
+                if (!begin_sync(cid))
+                    return -16;
 
-                if (!pending->bounce.allocate(nvme_protocol::page_count(length))) {
+                sync_request* pending = find_sync(cid);
+
+                // The block cache hands this path kernel buffers as well as
+                // user ranges; the range check keeps the two apart.
+                if (!astia::proc::pin_user_write(buffer, length, &physical, &token,
+                                                 true)) {
                     end_sync(cid);
 
-                    return -12;
+                    return -14;
                 }
 
-                physical = pending->bounce.physical();
-            }
+                uint64_t prp_list = UINT64_MAX;
 
-            command request{};
-
-            request.dword[0] = io_read | (static_cast<unsigned>(cid) << 16);
-            request.dword[1] = value.id;
-
-            if (!set_prp(request, physical, length)) {
-                end_sync(cid);
-
-                if (token != nullptr)
+                direct = nvme_protocol::fits_one_page(physical, length);
+                if (!direct) {
                     astia::proc::unpin(token);
 
-                return -22;
+                    token = nullptr;
+
+                    if (!prepare_bounce(pending->bounce, length, prp_list)) {
+                        end_sync(cid);
+
+                        return -12;
+                    }
+
+                    physical = pending->bounce.physical();
+                }
+
+                command request{};
+
+                request.dword[0] = io_read | (static_cast<unsigned>(cid) << 16);
+                request.dword[1] = value.id;
+
+                if (!set_prp(request, physical, length, prp_list)) {
+                    end_sync(cid);
+
+                    if (token != nullptr)
+                        astia::proc::unpin(token);
+
+                    return -22;
+                }
+
+                request.dword[10] = static_cast<unsigned>(offset / value.block_size);
+                request.dword[11] =
+                    static_cast<unsigned>((offset / value.block_size) >> 32);
+                request.dword[12] = length / value.block_size - 1;
+
+                submit_io(request);
             }
 
-            request.dword[10] = static_cast<unsigned>(offset / value.block_size);
-            request.dword[11] = static_cast<unsigned>((offset / value.block_size) >> 32);
-            request.dword[12] = length / value.block_size - 1;
+            const unsigned status   = poll_io(cid);
+            long           result   = status == 0 ? static_cast<long>(length) : -5;
+            bool           dma_safe = false;
 
-            submit_io(request);
+            {
+                controller_guard guard{sync};
 
-            const unsigned status = poll_io(cid);
-            long           result = status == 0 ? static_cast<long>(length) : -5;
+                if (!direct && result > 0) {
+                    sync_request* done = find_sync(cid);
 
-            if (!direct && result > 0) {
-                sync_request* done = find_sync(cid);
+                    if (done == nullptr ||
+                        !astia::proc::copy_out(buffer, length, done->bounce.data(), true))
+                        result = -14;
+                }
 
-                if (done == nullptr ||
-                    !astia::proc::copy_out(buffer, length, done->bounce.data(), true))
-                    result = -14;
+                dma_safe = finish_sync(cid);
             }
-
-            const bool dma_safe = finish_sync(cid);
 
             if (token != nullptr && dma_safe)
                 astia::proc::unpin(token);
@@ -1551,68 +1817,84 @@ namespace {
 
         long write(namespace_device& value, const void* buffer, unsigned length,
                    unsigned long long offset) {
-            if (!valid_transfer(value, const_cast<void*>(buffer), length, offset))
-                return -22;
-
             unsigned short cid = 0;
 
-            if (!begin_sync(cid))
-                return -16;
-
-            sync_request*          pending  = find_sync(cid);
             astia::u64             physical = 0;
             astia::proc::user_pin* token    = nullptr;
 
-            if (!astia::proc::pin_user_read(buffer, length, &physical, &token, true)) {
-                end_sync(cid);
+            {
+                controller_guard guard{sync};
 
-                return -14;
-            }
+                if (!valid_transfer(value, const_cast<void*>(buffer), length, offset))
+                    return -22;
 
-            const bool direct = nvme_protocol::fits_one_page(physical, length);
-            if (!direct) {
-                astia::proc::unpin(token);
+                if (!begin_sync(cid))
+                    return -16;
 
-                token = nullptr;
+                sync_request* pending = find_sync(cid);
 
-                if (!pending->bounce.allocate(nvme_protocol::page_count(length))) {
+                if (!astia::proc::pin_user_read(buffer, length, &physical, &token,
+                                                true)) {
                     end_sync(cid);
 
-                    return -12;
+                    return -14;
                 }
 
-                auto* source = static_cast<const unsigned char*>(buffer);
-                auto* target = static_cast<unsigned char*>(pending->bounce.data());
+                const bool direct = nvme_protocol::fits_one_page(physical, length);
 
-                for (unsigned i = 0; i < length; ++i) {
-                    target[i] = source[i];
-                }
+                uint64_t prp_list = UINT64_MAX;
 
-                physical = pending->bounce.physical();
-            }
-
-            command request{};
-
-            request.dword[0] = io_write | (static_cast<unsigned>(cid) << 16);
-            request.dword[1] = value.id;
-
-            if (!set_prp(request, physical, length)) {
-                end_sync(cid);
-
-                if (token != nullptr)
+                if (!direct) {
                     astia::proc::unpin(token);
 
-                return -22;
+                    token = nullptr;
+
+                    if (!prepare_bounce(pending->bounce, length, prp_list)) {
+                        end_sync(cid);
+
+                        return -12;
+                    }
+
+                    auto* source = static_cast<const unsigned char*>(buffer);
+                    auto* target = static_cast<unsigned char*>(pending->bounce.data());
+
+                    for (unsigned i = 0; i < length; ++i) {
+                        target[i] = source[i];
+                    }
+
+                    physical = pending->bounce.physical();
+                }
+
+                command request{};
+
+                request.dword[0] = io_write | (static_cast<unsigned>(cid) << 16);
+                request.dword[1] = value.id;
+
+                if (!set_prp(request, physical, length, prp_list)) {
+                    end_sync(cid);
+
+                    if (token != nullptr)
+                        astia::proc::unpin(token);
+
+                    return -22;
+                }
+
+                request.dword[10] = static_cast<unsigned>(offset / value.block_size);
+                request.dword[11] =
+                    static_cast<unsigned>((offset / value.block_size) >> 32);
+                request.dword[12] = (1u << 30) | (length / value.block_size - 1);
+
+                submit_io(request);
             }
 
-            request.dword[10] = static_cast<unsigned>(offset / value.block_size);
-            request.dword[11] = static_cast<unsigned>((offset / value.block_size) >> 32);
-            request.dword[12] = (1u << 30) | (length / value.block_size - 1);
-
-            submit_io(request);
-
             const unsigned status   = poll_io(cid);
-            const bool     dma_safe = finish_sync(cid);
+            bool           dma_safe = false;
+
+            {
+                controller_guard guard{sync};
+
+                dma_safe = finish_sync(cid);
+            }
 
             if (token != nullptr && dma_safe)
                 astia::proc::unpin(token);
@@ -1621,22 +1903,34 @@ namespace {
         }
 
         void quiesce() {
-            if (quiescing)
-                return;
+            {
+                controller_guard guard{sync};
 
-            quiescing    = true;
-            quiesce_safe = true;
+                if (quiescing)
+                    return;
+
+                quiescing    = true;
+                quiesce_safe = true;
+            }
 
             if (registers != nullptr) {
                 if ((read32(0x14) & 1) != 0)
                     write32(0x14, 0);
 
-                quiesce_safe = wait_ready(false);
+                const bool safe = wait_ready(false);
+
+                controller_guard guard{sync};
+
+                quiesce_safe = quiesce_safe && safe;
             }
 
-            if (msix_route.active())
-                quiesce_safe =
-                    astia::hw::pci_msix_release(&msix_route) == 0 && quiesce_safe;
+            if (msix_route.active()) {
+                const bool released = astia::hw::pci_msix_release(&msix_route) == 0;
+
+                controller_guard guard{sync};
+
+                quiesce_safe = quiesce_safe && released;
+            }
 
             const bool detached = detach_irq();
 
@@ -1658,6 +1952,8 @@ namespace {
                     astia::arch::cpu::relax();
                 }
             }
+
+            controller_guard guard{sync};
 
             msix_active = false;
 
@@ -1711,6 +2007,8 @@ namespace {
         }
 
         void release() {
+            controller_guard guard{sync};
+
             // Never tear down state a still-attached callback can reach.
             if (!detach_irq()) {
                 release_pending = true;
@@ -1797,6 +2095,20 @@ namespace {
 
             return -ENOTTY;
         }
+
+        // Not marked `override`: standalone module CI may build against a
+        // kernel checkout that predates blkdev::max_transfer(). On kernels
+        // that declare it, the signature still overrides the virtual method.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+#endif
+        astia::u32 max_transfer() const {
+            return nvme_protocol::max_transfer;
+        }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
         protected:
         long read_blocks(void* buffer, astia::u32 length, astia::u64 offset) override {

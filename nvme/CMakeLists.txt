@@ -29,7 +29,7 @@ function(astia_nvme_add_variant target output)
                 OUTPUT ${output}
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/nvme.cpp
                 COMPILE_OPTIONS
-                        -std=c++20 -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-exceptions -fno-rtti -fno-use-cxa-atexit -fno-unwind-tables
+                        -std=c++20 -O2 -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-exceptions -fno-rtti -fno-use-cxa-atexit -fno-unwind-tables
                         -fno-exceptions -fno-rtti -fno-threadsafe-statics
                         -fno-stack-protector -fno-omit-frame-pointer -mno-red-zone
                         -mcmodel=large -fno-asynchronous-unwind-tables -fno-use-cxa-atexit
@@ -143,4 +143,19 @@ if(ASTIA_BUILD_TESTS)
     add_test(NAME nvme_async_unit COMMAND ${ASTIA_NVME_ASYNC_UNIT})
     astia_add_test_label(nvme_async_unit "module;nvme;host;deterministic;async")
     astia_add_test_label(nvme_async_unit "sanitizer-host")
+
+    if(ASTIA_MODULE_QEMU)
+        add_test(NAME nvme_msix_qemu
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run-qemu.sh)
+        set_tests_properties(nvme_msix_qemu PROPERTIES
+                LABELS "module;nvme;qemu;msix;read-write;multi-namespace;deterministic"
+                ENVIRONMENT "QEMU=${ASTIA_MODULE_QEMU};NVME_QEMU_BUILD=${CMAKE_CURRENT_BINARY_DIR}/qemu;NVME_CASE=msix;ASTIA_TEST_BUILD=${CMAKE_BINARY_DIR}"
+                RESOURCE_LOCK astia-qemu)
+        add_test(NAME nvme_polling_qemu
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run-qemu.sh)
+        set_tests_properties(nvme_polling_qemu PROPERTIES
+                LABELS "module;nvme;qemu;polling;read-write;multi-namespace;deterministic"
+                ENVIRONMENT "QEMU=${ASTIA_MODULE_QEMU};NVME_QEMU_BUILD=${CMAKE_CURRENT_BINARY_DIR}/qemu;NVME_CASE=polling;ASTIA_TEST_BUILD=${CMAKE_BINARY_DIR}"
+                RESOURCE_LOCK astia-qemu)
+    endif()
 endif()

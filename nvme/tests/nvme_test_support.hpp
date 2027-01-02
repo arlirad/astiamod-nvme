@@ -14,11 +14,29 @@ namespace astia::arch {
     void cpu::relax() noexcept {}
 
     void cpu::full_fence() noexcept {}
+
+    void cpu::halt() {}
+
+    void cpu::interrupts() {}
+
+    void cpu::nointerrupts() {}
+
+    bool cpu::check_interrupts() {
+        return false;
+    }
+
+    bool cpu::in_interrupt() {
+        return false;
+    }
+
+    u32 cpu::current_index() {
+        return 0;
+    }
 } // namespace astia::arch
 
 namespace nvme_test {
     inline unsigned    dma_release_count = 0;
-    inline const void* released_dma[256]{};
+    inline const void* released_dma[8192]{};
     inline unsigned    released_dma_count        = 0;
     inline bool        host_dma                  = false;
     inline astia::u64  bar_mapped                = 0;
@@ -33,8 +51,8 @@ namespace nvme_test {
     inline bool        disable_msix_result       = true;
     inline bool        disable_bus_master_result = true;
     inline bool (*before_disable_check)()        = nullptr;
-    inline unsigned            event_sequence    = 0;
-    inline unsigned            dma_release_sequence[256]{};
+    inline unsigned event_sequence               = 0;
+    inline unsigned dma_release_sequence[8192]{};
     inline unsigned            bus_master_disable_sequence = 0;
     inline astia::hw::pci_bar* mapped_bar                  = nullptr;
 

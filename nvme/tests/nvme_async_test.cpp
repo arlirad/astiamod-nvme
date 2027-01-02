@@ -6,23 +6,6 @@
 #include "../nvme.cpp"
 }
 
-namespace astia::arch {
-    // Host stand-ins: no interrupt gate, so poll_io keeps its polling path.
-    void cpu::halt() {}
-
-    void cpu::interrupts() {}
-
-    void cpu::nointerrupts() {}
-
-    bool cpu::check_interrupts() {
-        return false;
-    }
-
-    bool cpu::in_interrupt() {
-        return false;
-    }
-} // namespace astia::arch
-
 namespace {
     bool woken = false;
 
@@ -327,7 +310,7 @@ namespace {
         assert(f.device.submit_async(f.space, request) == 0);
 
         const unsigned short live_cid = f.device.async_requests[0].cid;
-        const unsigned       stales   = queue_depth - 1;
+        const unsigned       stales   = max_queue_depth - 1;
 
         for (unsigned i = 0; i < stales; ++i) {
             complete_entry(f.device, i, static_cast<unsigned short>(0x4000 + i), 0);

@@ -8,7 +8,7 @@
 int main() {
     using namespace nvme_protocol;
 
-    geometry geometry{true, 16, 512};
+    geometry geometry{true, max_transfer / 512, 512};
     static_assert(astia::mm::page_size == astia::mm::page_size);
 
     char buffer[max_transfer]{};
@@ -43,16 +43,18 @@ int main() {
     assert(encode_io(read, read_opcode, 8, 1, 0x2fff, 4097, 0, 1, false));
     assert(read.dword[8] == 0x3000);
     assert(read.dword[9] == 0);
-    assert(!set_prp(read, astia::mm::page_size - 1u, max_transfer));
-    assert(set_prp(read, astia::mm::page_size, max_transfer));
-    assert(read.dword[8] == 0x2000);
+    assert(!set_prp(read, astia::mm::page_size - 1u, max_transfer, 0x4000));
+    assert(!set_prp(read, astia::mm::page_size, max_transfer));
+    assert(set_prp(read, astia::mm::page_size, max_transfer, 0x4000));
+    assert(read.dword[8] == 0x4000);
+    assert(read.dword[9] == 0);
     assert(set_prp(read, astia::mm::page_size - 1u, astia::mm::page_size + 1u));
     assert(!set_prp(read, astia::mm::page_size - 1u, astia::mm::page_size + 2u));
     assert(!set_prp(read, 0, 0));
     assert(page_count(0) == 0);
     assert(page_count(astia::mm::page_size) == 1);
     assert(page_count(astia::mm::page_size + 1u) == 2);
-    assert(page_count(max_transfer) == 2);
+    assert(page_count(max_transfer) == max_transfer / astia::mm::page_size);
     assert(fits_one_page(astia::mm::page_size, astia::mm::page_size));
     assert(fits_one_page(astia::mm::page_size - 1u, 1));
     assert(!fits_one_page(astia::mm::page_size - 1u, 2));
