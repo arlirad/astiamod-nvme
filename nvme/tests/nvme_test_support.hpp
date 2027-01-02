@@ -51,12 +51,14 @@ namespace nvme_test {
     inline bool        disable_msix_result       = true;
     inline bool        disable_bus_master_result = true;
     inline bool (*before_disable_check)()        = nullptr;
-    inline unsigned event_sequence               = 0;
-    inline unsigned dma_release_sequence[8192]{};
-    inline unsigned bus_master_disable_sequence = 0;
+    inline unsigned            event_sequence    = 0;
+    inline unsigned            dma_release_sequence[8192]{};
+    inline unsigned            bus_master_disable_sequence = 0;
+    inline astia::hw::pci_bar* mapped_bar                  = nullptr;
 
     inline void reset_release_tracking() {
         released_dma_count = 0;
+        mapped_bar         = nullptr;
     }
 }
 
@@ -158,39 +160,6 @@ namespace astia::hw {
         return nvme_test::disable_msix_result;
     }
 
-    bool pci_map_bar(pci_device& device, u8 index) {
-        if (!nvme_test::map_bar_result || device.bars[index].mapped_valid)
-            return false;
-
-        device.bars[index].mapped_valid = true;
-
-        ++nvme_test::bar_maps;
-
-        return true;
-    }
-
-    bool pci_unmap_bar(pci_device& device, u8 index) {
-        if (!device.bars[index].mapped_valid)
-            return false;
-
-        ++nvme_test::bar_unmaps;
-
-        if (!nvme_test::unmap_bar_result)
-            return false;
-
-        device.bars[index].mapped_valid = false;
-
-        return true;
-    }
-
-    u64 pci_bar_mapped(const pci_device&, u8) {
-        return nvme_test::bar_mapped;
-    }
-
-    u64 pci_bar_size(const pci_device&, u8) {
-        return nvme_test::bar_size;
-    }
-
     bool pci_msix_request(pci_device*, arch::interrupt_vector_handler, void*,
                           pci_msix_route*) {
         return false;
@@ -214,6 +183,100 @@ namespace astia::hw {
 
     bool pci_msix_release(pci_msix_route*) {
         return true;
+    }
+
+    mmio_mapping::~mmio_mapping() {
+        (void) release();
+    }
+
+    mmio_mapping::mmio_mapping(mmio_mapping&& other) noexcept
+        : physical_(other.physical_), mapped_base_(other.mapped_base_),
+          virtual_base_(other.virtual_base_), offset_(other.offset_),
+          mapped_bytes_(other.mapped_bytes_), length_(other.length_), kind_(other.kind_) {
+        other.physical_     = 0;
+        other.mapped_base_  = 0;
+        other.virtual_base_ = 0;
+        other.offset_       = 0;
+        other.mapped_bytes_ = 0;
+        other.length_       = 0;
+        other.kind_         = mapping_kind::none;
+    }
+
+    mmio_mapping& mmio_mapping::operator=(mmio_mapping&& other) noexcept {
+        if (this != &other) {
+            (void) release();
+
+            physical_     = other.physical_;
+            mapped_base_  = other.mapped_base_;
+            virtual_base_ = other.virtual_base_;
+            offset_       = other.offset_;
+            mapped_bytes_ = other.mapped_bytes_;
+            length_       = other.length_;
+            kind_         = other.kind_;
+
+            other.physical_     = 0;
+            other.mapped_base_  = 0;
+            other.virtual_base_ = 0;
+            other.offset_       = 0;
+            other.mapped_bytes_ = 0;
+            other.length_       = 0;
+            other.kind_         = mapping_kind::none;
+        }
+
+        return *this;
+    }
+
+    bool mmio_mapping::release() {
+        if (mapped_base_ == 0)
+            return true;
+
+        ++nvme_test::bar_unmaps;
+
+        if (!nvme_test::unmap_bar_result)
+            return false;
+
+        if (nvme_test::mapped_bar != nullptr)
+            nvme_test::mapped_bar->mapped_valid = false;
+
+        nvme_test::mapped_bar = nullptr;
+
+        physical_     = 0;
+        mapped_base_  = 0;
+        virtual_base_ = 0;
+        offset_       = 0;
+        mapped_bytes_ = 0;
+        length_       = 0;
+        kind_         = mapping_kind::none;
+
+        return true;
+    }
+
+    optional<mmio_mapping> mmio_mapping::map_pci(u64 physical, usz length, bool) {
+        mmio_mapping mapping{};
+
+        mapping.physical_     = physical;
+        mapping.mapped_base_  = nvme_test::bar_mapped;
+        mapping.virtual_base_ = nvme_test::bar_mapped;
+        mapping.mapped_bytes_ = length;
+        mapping.length_       = length;
+        mapping.kind_         = mapping_kind::pci;
+
+        return mapping;
+    }
+
+    optional<mmio_mapping> pci_bar::map() const {
+        if (io || !nvme_test::map_bar_result || mapped_valid ||
+            nvme_test::bar_mapped == 0 || nvme_test::bar_size == 0)
+            return error_t::ebusy;
+
+        auto& bar = const_cast<pci_bar&>(*this);
+
+        bar.mapped_valid      = true;
+        nvme_test::mapped_bar = &bar;
+
+        ++nvme_test::bar_maps;
+
+        return mmio_mapping::map_pci(address, nvme_test::bar_size, prefetchable);
     }
 }
 

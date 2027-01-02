@@ -48,7 +48,7 @@ namespace {
 
     using dma = astia::mm::dma_buffer;
 
-    using astia::hw::pci_mmio_region;
+    using astia::hw::mmio_mapping;
 
     using command = nvme_protocol::command;
 
@@ -230,7 +230,7 @@ namespace {
         unsigned                  stale_completions  = 0;
         unsigned                  interrupt_line     = 0;
         astia::hw::pci_msix_route msix_route{};
-        pci_mmio_region           bar;
+        mmio_mapping              bar;
         astia::u32                cid_generation = 0;
         retired_cid               retired_cids[max_retired_cids]{};
         unsigned                  retired_cid_count = 0;
@@ -1471,19 +1471,23 @@ namespace {
                 }
             } guard{*this};
 
-            if (!bar.acquire(*pci, 0))
+            auto mapping = pci->bars[0].map();
+            if (!mapping)
                 return false;
 
-            const unsigned long long mapped = bar.base();
-            const unsigned long long size   = bar.length();
+            bar = static_cast<astia::hw::mmio_mapping&&>(mapping.value);
 
-            if (mapped == 0 || size < register_space)
+            auto* mapped = bar.base();
+
+            const unsigned long long size = bar.length();
+
+            if (mapped == nullptr || size < register_space)
                 return false;
 
             if (!astia::hw::pci_disable_msix(*pci))
                 return false;
 
-            registers  = reinterpret_cast<volatile unsigned char*>(mapped);
+            registers  = static_cast<volatile unsigned char*>(mapped);
             capability = read64(0);
 
             if (((capability >> 48) & 0xf) != 0)
