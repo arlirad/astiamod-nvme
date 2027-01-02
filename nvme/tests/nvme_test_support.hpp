@@ -51,8 +51,8 @@ namespace nvme_test {
     inline bool        disable_msix_result       = true;
     inline bool        disable_bus_master_result = true;
     inline bool (*before_disable_check)()        = nullptr;
-    inline unsigned event_sequence               = 0;
-    inline unsigned dma_release_sequence[8192]{};
+    inline unsigned            event_sequence    = 0;
+    inline unsigned            dma_release_sequence[8192]{};
     inline unsigned            bus_master_disable_sequence = 0;
     inline astia::hw::pci_bar* mapped_bar                  = nullptr;
 
